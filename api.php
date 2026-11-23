@@ -61,7 +61,7 @@ function conectarBanco(): PDO
         return $pdo;
     }
 
-    $databaseUrl = getenv('postgresql://octosaber_app:EdkTJR2bn2V1yU69CrD8N5TxEPhoZGHC@dpg-dc25l7m8bjmc73a5kj1g-a/octosaber');
+    $databaseUrl = getenv('DATABASE_URL');
     if ($databaseUrl === false || trim($databaseUrl) === '') {
         error_log('DATABASE_URL is not configured.');
         responder(
