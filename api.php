@@ -11,7 +11,7 @@ $origensPermitidas = array_filter(
         explode(
             ',',
             getenv('OCTOSABER_ALLOWED_ORIGINS')
-                ?: 'http://localhost:8081,http://127.0.0.1:8081,http://192.168.200.27:8081'
+                ?: 'http://localhost:8081,http://127.0.0.1:8081,http://192.168.200.27:8081,https://octosaber-mobile.onrender.com'
         )
     )
 );
