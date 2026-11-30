@@ -1132,7 +1132,7 @@ try {
 
         case 'questoes':
 
-            exigirLogin();
+            $idUsuario = exigirLogin();
 
             $limite =
                 min(
@@ -1200,6 +1200,41 @@ try {
 
                 $parametros[] =
                     $idBanca;
+            }
+
+            $naoRespondidas = filter_var(
+                $dados['nao_respondidas']
+                    ?? $_GET['nao_respondidas']
+                    ?? false,
+                FILTER_VALIDATE_BOOLEAN
+            );
+
+            if ($naoRespondidas) {
+                $sql .=
+                    " AND NOT EXISTS (
+                        SELECT 1
+                        FROM respostas_questoes r
+                        WHERE r.id_usuario = ?
+                          AND r.id_questao = q.id_questao
+                    )";
+
+                $parametros[] = $idUsuario;
+            }
+
+            $comAlternativas = filter_var(
+                $dados['com_alternativas']
+                    ?? $_GET['com_alternativas']
+                    ?? false,
+                FILTER_VALIDATE_BOOLEAN
+            );
+
+            if ($comAlternativas) {
+                $sql .=
+                    " AND (
+                        SELECT COUNT(*)
+                        FROM alternativas a
+                        WHERE a.id_questao = q.id_questao
+                    ) >= 2";
             }
 
             $sql .=
@@ -1574,6 +1609,23 @@ try {
                     ];
             }
 
+            $stmt = $pdo->prepare(
+                "SELECT
+                    COUNT(*) AS questoes_respondidas,
+                    COALESCE(
+                        ROUND(
+                            100.0 * SUM(CASE WHEN correta = 1 THEN 1 ELSE 0 END)
+                            / NULLIF(COUNT(*), 0),
+                            0
+                        ),
+                        0
+                    ) AS taxa_acerto
+                 FROM respostas_questoes
+                 WHERE id_usuario = ?"
+            );
+            $stmt->execute([$idUsuario]);
+            $estatisticas = array_merge($estatisticas, $stmt->fetch());
+
             responder(
                 [
                     'ok' => true,
@@ -1882,6 +1934,232 @@ try {
         PLANOS
         ========================================================
         */
+
+        case 'plano_estudo':
+
+            $idUsuario = exigirLogin();
+
+            $stmt = $pdo->prepare(
+                "SELECT
+                    id_plano_estudo,
+                    id_usuario,
+                    nome,
+                    descricao,
+                    data_inicio,
+                    meta_diaria_minutos,
+                    meta_semanal_minutos,
+                    meta_questoes_dia,
+                    ativo
+                 FROM planos_estudo
+                 WHERE id_usuario = ?
+                   AND ativo = TRUE
+                 LIMIT 1"
+            );
+            $stmt->execute([$idUsuario]);
+            $plano = $stmt->fetch();
+
+            $agenda = [];
+            if ($plano) {
+                $stmt = $pdo->prepare(
+                    "SELECT
+                        id_agenda,
+                        data_estudo,
+                        horario,
+                        titulo,
+                        descricao,
+                        tipo,
+                        concluido,
+                        tempo_planejado_minutos
+                     FROM agenda_estudos
+                     WHERE id_plano_estudo = ?
+                     ORDER BY data_estudo, horario, id_agenda"
+                );
+                $stmt->execute([(int)$plano['id_plano_estudo']]);
+                $agenda = $stmt->fetchAll();
+            }
+
+            responder(
+                [
+                    'ok' => true,
+                    'plano' => $plano ?: [
+                        'meta_diaria_minutos' => 120,
+                        'meta_semanal_minutos' => 840,
+                        'meta_questoes_dia' => 20
+                    ],
+                    'agenda' => $agenda
+                ]
+            );
+
+            break;
+
+
+        case 'salvar_plano_estudo':
+
+            $idUsuario = exigirLogin();
+            $diaria = max(30, min(480, (int)($dados['diaria'] ?? 120)));
+            $semanal = max($diaria, min(3360, (int)($dados['semanal'] ?? ($diaria * 7))));
+            $questoesDia = max(1, min(300, (int)($dados['questoes'] ?? 20)));
+
+            $stmt = $pdo->prepare(
+                "INSERT INTO planos_estudo
+                    (
+                        id_usuario,
+                        meta_diaria_minutos,
+                        meta_semanal_minutos,
+                        meta_questoes_dia
+                    )
+                 VALUES (?, ?, ?, ?)
+                 ON CONFLICT (id_usuario) DO UPDATE
+                 SET meta_diaria_minutos = EXCLUDED.meta_diaria_minutos,
+                     meta_semanal_minutos = EXCLUDED.meta_semanal_minutos,
+                     meta_questoes_dia = EXCLUDED.meta_questoes_dia,
+                     ativo = TRUE"
+            );
+            $stmt->execute([$idUsuario, $diaria, $semanal, $questoesDia]);
+
+            responder(
+                [
+                    'ok' => true,
+                    'mensagem' => 'Metas do plano salvas.'
+                ]
+            );
+
+            break;
+
+
+        case 'adicionar_agenda_estudo':
+
+            $idUsuario = exigirLogin();
+            $data = (string)($dados['data'] ?? date('Y-m-d'));
+            $horario = (string)($dados['horario'] ?? '09:00');
+            $titulo = trim((string)($dados['titulo'] ?? ''));
+            $tipo = (string)($dados['tipo'] ?? 'OUTRO');
+            $minutos = max(0, min(1440, (int)($dados['minutos'] ?? 60)));
+            $tiposPermitidos = [
+                'CURSO',
+                'QUESTOES',
+                'SIMULADO',
+                'REDACAO',
+                'LEITURA',
+                'MATERIAL',
+                'OUTRO'
+            ];
+
+            $dataValida = preg_match('/^(\d{4})-(\d{2})-(\d{2})$/', $data, $partes)
+                && checkdate((int)$partes[2], (int)$partes[3], (int)$partes[1]);
+            $horarioValido = preg_match('/^(\d{2}):(\d{2})$/', $horario, $partesHorario)
+                && (int)$partesHorario[1] < 24
+                && (int)$partesHorario[2] < 60;
+            $comprimentoTitulo = preg_match_all('/./us', $titulo);
+
+            if (
+                $titulo === ''
+                || $comprimentoTitulo === false
+                || $comprimentoTitulo > 200
+                || !$dataValida
+                || !$horarioValido
+                || !in_array($tipo, $tiposPermitidos, true)
+            ) {
+                responder(
+                    [
+                        'ok' => false,
+                        'erro' => 'Confira os dados da atividade.'
+                    ],
+                    400
+                );
+            }
+
+            $stmt = $pdo->prepare(
+                "INSERT INTO planos_estudo (id_usuario)
+                 VALUES (?)
+                 ON CONFLICT (id_usuario) DO UPDATE
+                 SET ativo = TRUE"
+            );
+            $stmt->execute([$idUsuario]);
+
+            $stmt = $pdo->prepare(
+                "SELECT id_plano_estudo
+                 FROM planos_estudo
+                 WHERE id_usuario = ?
+                   AND ativo = TRUE
+                 LIMIT 1"
+            );
+            $stmt->execute([$idUsuario]);
+            $idPlano = (int)$stmt->fetchColumn();
+
+            $stmt = $pdo->prepare(
+                "INSERT INTO agenda_estudos
+                    (
+                        id_plano_estudo,
+                        data_estudo,
+                        horario,
+                        titulo,
+                        tipo,
+                        tempo_planejado_minutos
+                    )
+                 VALUES (?, ?, ?, ?, ?, ?)"
+            );
+            $stmt->execute([$idPlano, $data, $horario, $titulo, $tipo, $minutos]);
+
+            responder(
+                [
+                    'ok' => true,
+                    'mensagem' => 'Atividade adicionada à agenda.'
+                ]
+            );
+
+            break;
+
+
+        case 'concluir_agenda_estudo':
+
+            $idUsuario = exigirLogin();
+            $idAgenda = (int)($dados['id_agenda'] ?? 0);
+
+            if ($idAgenda <= 0) {
+                responder(
+                    [
+                        'ok' => false,
+                        'erro' => 'Atividade inválida.'
+                    ],
+                    400
+                );
+            }
+
+            $stmt = $pdo->prepare(
+                "UPDATE agenda_estudos a
+                 SET concluido = TRUE,
+                     tempo_real_minutos = CASE
+                         WHEN a.tempo_real_minutos = 0
+                         THEN a.tempo_planejado_minutos
+                         ELSE a.tempo_real_minutos
+                     END
+                 FROM planos_estudo p
+                 WHERE a.id_agenda = ?
+                   AND a.id_plano_estudo = p.id_plano_estudo
+                   AND p.id_usuario = ?"
+            );
+            $stmt->execute([$idAgenda, $idUsuario]);
+
+            if ($stmt->rowCount() === 0) {
+                responder(
+                    [
+                        'ok' => false,
+                        'erro' => 'Atividade não encontrada.'
+                    ],
+                    404
+                );
+            }
+
+            responder(
+                [
+                    'ok' => true,
+                    'mensagem' => 'Atividade marcada como concluída.'
+                ]
+            );
+
+            break;
+
 
         case 'planos':
 
